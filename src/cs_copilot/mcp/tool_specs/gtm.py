@@ -180,6 +180,29 @@ _METHODS = [
         True,
     ),
     (
+        "gtm_diagnose_trash_nodes",
+        "diagnose_trash_nodes",
+        "Find GTM nodes whose molecules are as dissimilar as a random bag, with evidence "
+        "of what sits in them and why.",
+        False,
+        False,
+    ),
+    (
+        "gtm_refit_with_capacity",
+        "refit_gtm_with_capacity",
+        "Refit the loaded GTM map with more basis functions or other hyperparameters and "
+        "score the change on held-out molecules.",
+        False,
+        False,
+    ),
+    (
+        "gtm_zoom_nodes",
+        "zoom_gtm_nodes",
+        "Fit and save a zoomed child GTM map on the molecules of selected nodes.",
+        False,
+        False,
+    ),
+    (
         "gtm_train_on_latent_space",
         "train_gtm_on_latent_space",
         "Train a GTM model on autoencoder latent vectors.",

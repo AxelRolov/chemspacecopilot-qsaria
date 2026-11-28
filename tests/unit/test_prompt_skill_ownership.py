@@ -64,6 +64,15 @@ def test_high_risk_procedures_live_in_skills():
             "filtered_density",
             "neighborhood score",
         ],
+        "gtm-map-quality": [
+            "chemspace_plan_analysis",
+            "gtm_diagnose_trash_nodes",
+            "gtm_refit_with_capacity",
+            "gtm_zoom_nodes",
+            "improves_heldout",
+            "Never edit GTM weights by hand",
+            "dataset-normalization",
+        ],
         "gtm-activity-landscape": [
             "chemspace_plan_analysis",
             "gtm_create_activity_landscapes",

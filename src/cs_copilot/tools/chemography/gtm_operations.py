@@ -3671,6 +3671,56 @@ def calculate_gtm_ruggedness(dataset_name: str, gtm_name: str, agent: Agent) -> 
         raise
 
 
+def write_gtm_and_dataset(
+    df: pd.DataFrame,
+    gtm: Any,
+    dataset_name: str,
+    gtm_name: str,
+    *,
+    agent: Optional[Agent] = None,
+) -> tuple[str, str]:
+    """Write a GTM model and its dataset as new, versioned chemical-space artifacts.
+
+    Args:
+        df: Dataset the map was fitted on, descriptor column included.
+        gtm: Fitted GTM model.
+        dataset_name: Stem of the dataset file.
+        gtm_name: Stem of the model file.
+        agent: Optional agent whose session scopes the artifact paths.
+
+    Returns:
+        ``(dataset_path, model_path)`` as written.
+    """
+    saved_df_path = _chemical_space_artifact_path(
+        f"{dataset_name}{CSV_EXTENSION}",
+        "gtm",
+        "datasets",
+        agent=agent,
+    )
+    saved_gtm_path = _chemical_space_artifact_path(
+        f"{gtm_name}{PKL_GZ_EXTENSION}",
+        "gtm",
+        "models",
+        agent=agent,
+    )
+
+    # Re-saving a map writes a new version: registered outputs are immutable.
+    saved_df_path = S3.first_free_path(saved_df_path)
+    saved_gtm_path = S3.first_free_path(saved_gtm_path)
+
+    logger.debug(f"Saving dataset to {saved_df_path}")
+    with S3.open(saved_df_path, "w") as f:
+        df.to_csv(f, sep="\t", index=False)
+
+    logger.debug(f"Saving GTM model to {saved_gtm_path}")
+    with S3.open(saved_gtm_path, "wb") as f:
+        with gzip.open(f, "wb") as gz:
+            dill.dump(gtm, gz)
+
+    logger.info(f"Successfully saved files: {saved_df_path}, {saved_gtm_path}")
+    return saved_df_path, saved_gtm_path
+
+
 def save_gtm_and_dataset(dataset_name: str, gtm_name: str, agent: Agent) -> str:
     """
     Save a GTM model and its associated dataset from the agent's session state.
@@ -3715,36 +3765,9 @@ def save_gtm_and_dataset(dataset_name: str, gtm_name: str, agent: Agent) -> str:
         gtm = agent.session_state[gtm_name]
         df = agent.session_state[dataset_name]
 
-        # Generate file paths
-        saved_df_path = _chemical_space_artifact_path(
-            f"{dataset_name}{CSV_EXTENSION}",
-            "gtm",
-            "datasets",
-            agent=agent,
+        saved_df_path, saved_gtm_path = write_gtm_and_dataset(
+            df, gtm, dataset_name, gtm_name, agent=agent
         )
-        saved_gtm_path = _chemical_space_artifact_path(
-            f"{gtm_name}{PKL_GZ_EXTENSION}",
-            "gtm",
-            "models",
-            agent=agent,
-        )
-
-        # Re-saving a map writes a new version: registered outputs are immutable.
-        saved_df_path = S3.first_free_path(saved_df_path)
-        saved_gtm_path = S3.first_free_path(saved_gtm_path)
-
-        # Save dataset
-        logger.debug(f"Saving dataset to {saved_df_path}")
-        with S3.open(saved_df_path, "w") as f:
-            df.to_csv(f, sep="\t", index=False)
-
-        # Save GTM model
-        logger.debug(f"Saving GTM model to {saved_gtm_path}")
-        with S3.open(saved_gtm_path, "wb") as f:
-            with gzip.open(f, "wb") as gz:
-                dill.dump(gtm, gz)
-
-        logger.info(f"Successfully saved files: {saved_df_path}, {saved_gtm_path}")
         return f"dataset_path: {saved_df_path}; gtm_path: {saved_gtm_path}"
 
     except Exception as e:
@@ -4294,6 +4317,10 @@ class GTMData:
     def __init__(self):
         self.gtm = None
         self.df = None
+        self.X = None  # descriptors in the space the map was fitted in
+        self.descriptor_type = None
+        self.dataset_path = None
+        self.model_path = None
         self.resps = None
         self.source = None
         self.source_NB = None
@@ -4369,6 +4396,10 @@ def load_and_prepare_gtm_data_with_model(
         resps = resps.cpu().numpy()
 
         data.df = df
+        data.X = X
+        data.descriptor_type = prepared.effective_descriptor
+        data.dataset_path = data_file
+        data.model_path = gtm_model_path
         data.resps = resps
 
         # Compute molecule coordinates and visualization info
@@ -4500,6 +4531,8 @@ def populate_gtm_data_from_latent_vectors(
 
     # Use scaled latent vectors as high-dimensional representation for NN computation
     X_scaled = scaler.transform(latent_vectors).astype(np.float64)
+    data.X = X_scaled
+    data.descriptor_type = getattr(gtm_model, "descriptor_backend", None)
 
     # Validate GTM compatibility
     n_nodes = resps.shape[1]
@@ -4586,9 +4619,12 @@ def load_and_prepare_gtm_data(
         data = GTMData()
 
         # Load GTM and dataset
-        data.gtm, data.df, _, data.resps = data_load_and_prep(
+        data.gtm, data.df, data.X, data.resps = data_load_and_prep(
             dataset, gtm_model, descriptor_type=descriptor_type, agent=agent
         )
+        data.descriptor_type = get_session_descriptor_type(agent, descriptor_type)
+        data.dataset_path = _ensure_suffix(dataset, ".csv")
+        data.model_path = _ensure_suffix(gtm_model, ".pkl.gz")
         data.source, data.source_NB = load_gtm(
             dataset, gtm_model, descriptor_type=descriptor_type, agent=agent
         )

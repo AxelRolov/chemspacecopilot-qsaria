@@ -22,6 +22,7 @@ def test_default_registry_loads_workflow_catalog():
         "chembl-target-retrieval",
         "gtm-density-landscape",
         "gtm-activity-landscape",
+        "gtm-map-quality",
         "chembl-to-gtm-report",
         "candidate-design-to-gtm",
         "retrosynthesis-for-candidates",

@@ -87,6 +87,7 @@ Capabilities:
 - **Density**: Analyze compound distributions and neighborhood preservation on GTM maps
 - **Activity**: Create activity landscapes for structure-activity relationship (SAR) exploration
 - **Project**: Map external datasets onto existing GTM maps for comparative analysis
+- **Map quality**: Find trash nodes, explain them, and relieve them with capacity refits or zoomed maps
 
 Key Features:
 - Smart caching: Automatically reuses loaded GTM models across operations within the same session

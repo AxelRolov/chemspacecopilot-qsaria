@@ -156,6 +156,10 @@ GTM_AGENT_INSTRUCTIONS = [
     "Follow `gtm-density-landscape` for density maps, compound distributions, and "
     "dense-node analysis. Follow `gtm-activity-landscape` for activity/SAR maps, "
     "active-region analysis, and activity landscape artifacts.",
+    "Follow `gtm-map-quality` when nodes mix unrelated molecules (trash nodes), when "
+    "the user asks whether a map can be trusted or improved, or asks to zoom into a "
+    "crowded region. Judge every map change on held-out scores, and never edit GTM "
+    "weights directly.",
     "Default GTM optimization strategy is low unless the user explicitly asks for a "
     "medium, high, thorough, exhaustive, or otherwise slower search.",
     "Read session_state['map_type'] before GTM work. default_map means project onto "

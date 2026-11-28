@@ -9,6 +9,7 @@ gtm_operations.py for the actual implementations.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
 
@@ -21,7 +22,7 @@ from cs_copilot.tools.io.session_memory import (
     update_state_targets,
 )
 
-from . import gtm_operations
+from . import gtm_map_quality, gtm_operations
 from .dimensionality_reduction import BaseDRToolkit, DRToolkitError
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,10 @@ class GTMToolkit(BaseDRToolkit):
         self.register(self.load_activity_landscape_csv)
         self.register(self.save_gtm_landscape_plot)
         self.register(self.project_data_on_gtm)
+        # Map-quality tools: find trash nodes, then give the manifold more room
+        self.register(self.diagnose_trash_nodes)
+        self.register(self.refit_gtm_with_capacity)
+        self.register(self.zoom_gtm_nodes)
         # Latent-space GTM tools (for Peptide Designer integration)
         self.register(self.train_gtm_on_latent_space)
         self.register(self.load_latent_data_on_gtm)
@@ -1476,6 +1481,310 @@ class GTMToolkit(BaseDRToolkit):
             label="Projected GTM map",
         )
         return result
+
+    # =========================================================================
+    # Map-quality tools: trash nodes, capacity, zoom
+    # =========================================================================
+
+    def diagnose_trash_nodes(
+        self,
+        top_n: int = 10,
+        min_population: int = 5,
+        agent: Optional[Agent] = None,
+        session_state: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Find the trash nodes of the loaded GTM map and report what sits in them.
+
+        A trash node holds molecules that are no more similar to one another than a
+        random bag drawn from the same dataset: the map put them together because it
+        ran out of room, not because they belong together. Crowded nodes (many times
+        the average population) are listed too, because they hide detail.
+
+        Requires ``load_and_prep_data`` to have run first in this session. Use the
+        evidence to decide what to change, then measure the change with
+        ``refit_gtm_with_capacity`` or ``zoom_gtm_nodes``. Never report a node as
+        fixed without re-running this diagnosis.
+
+        Each listed node carries ``likely_causes``, ordered hints to weigh against
+        the examples and scaffolds:
+            - "off_manifold_outliers": most molecules sit far from the node
+              (``off_manifold_fraction``). They are outside what the map models;
+              tuning the map for them costs the molecules it models well.
+            - "structure_alerts": charged species, unusual elements, isotopes or
+              extreme sizes are over-represented (``alert_counts``). Check the
+              dataset normalization before changing the map.
+            - "short_descriptor_vectors": the node's descriptor vectors are short
+              (``descriptor_norm_ratio`` low; for count fingerprints, small molecules
+              with few features, see ``median_heavy_atoms``). Short vectors lie close
+              together whatever they encode, so the map cannot tell them apart.
+            - "unresolved_chemotypes": the molecules sit close to the node yet differ
+              structurally (several scaffolds, ``top_scaffold_share`` low). The
+              descriptors or the map's resolution do not separate them.
+            - "crowding": far more molecules than an average node.
+
+        Args:
+            top_n: Maximum trash nodes, and crowded nodes, to return (1..50). Counts
+                in the summary always cover the whole map.
+            min_population: Fewest molecules a node needs before it is judged.
+
+        Returns:
+            JSON with ``summary`` (whole-map counts, including
+            ``fraction_in_trash_nodes``), ``trash_nodes``, ``crowded_nodes`` and
+            ``node_table_path``, the CSV holding every populated node.
+
+        Raises:
+            AttributeError: If data hasn't been loaded yet
+            ValueError: If top_n or min_population is out of range
+        """
+        if not 1 <= top_n <= 50:
+            raise ValueError("top_n must be 1..50.")
+        diagnosis = gtm_map_quality.run_trash_node_diagnosis(
+            self._gtm_data, min_population=min_population
+        )
+        node_table_path = gtm_map_quality.save_node_quality_table(diagnosis, agent=agent)
+        report = gtm_map_quality.trash_node_report(
+            diagnosis, top_n=top_n, node_table_path=node_table_path
+        )
+        trash_ids = diagnosis.nodes.loc[diagnosis.nodes["is_trash"], "node_index"].tolist()
+        for state in update_state_targets(agent, session_state):
+            map_id = self._current_or_new_map_id(
+                state,
+                dataset_path=getattr(self._gtm_data, "dataset_path", None),
+                model_path=getattr(self._gtm_data, "model_path", None),
+                descriptor_type=getattr(self._gtm_data, "descriptor_type", None),
+                source_agent=getattr(agent, "name", None),
+                source_tool="diagnose_trash_nodes",
+            )
+            register_session_object(
+                state,
+                "analysis",
+                {
+                    "analysis_type": "gtm_trash_nodes",
+                    "map_id": map_id,
+                    "summary": report["summary"],
+                    "node_table_path": node_table_path,
+                },
+                label="GTM trash-node diagnosis",
+                source_agent=getattr(agent, "name", None),
+                source_tool="diagnose_trash_nodes",
+            )
+            if trash_ids:
+                register_session_object(
+                    state,
+                    "zone",
+                    {"zone_type": "trash", "map_id": map_id, "node_ids": trash_ids},
+                    label="Trash GTM zone",
+                    source_agent=getattr(agent, "name", None),
+                    source_tool="diagnose_trash_nodes",
+                    set_current=False,
+                )
+        return json.dumps(report, indent=2)
+
+    def refit_gtm_with_capacity(
+        self,
+        dataset_name: str,
+        gtm_name: str,
+        agent: Agent,
+        basis_functions_sqrt: Optional[int] = None,
+        nodes_sqrt: Optional[int] = None,
+        basis_width: Optional[float] = None,
+        reg_coeff: Optional[float] = None,
+        keep: Literal["if_better", "always", "never"] = "if_better",
+        validation_fraction: float = 0.2,
+        session_state: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Refit the loaded GTM map with more capacity and measure whether that helped.
+
+        Use after ``diagnose_trash_nodes`` when nodes mix unrelated chemotypes. The
+        current map's hyperparameters are the baseline; pass only what should
+        change. With no hyperparameter given, the basis-function grid grows by half,
+        which is the standard way to add capacity. More nodes alone add resolution
+        but no flexibility; a larger ``basis_functions_sqrt`` or a smaller
+        ``reg_coeff`` lets the manifold bend further.
+
+        Both settings are fitted on the same part of the dataset and scored on the
+        held-out rest, because a more flexible map always fits its own molecules
+        better. Report the held-out numbers, not the fitted ones.
+
+        Requires ``load_and_prep_data`` to have run first in this session. Not for
+        the pretrained Default Map unless the user asked to replace it with a map
+        fitted on their dataset; zoom into its nodes instead.
+
+        Args:
+            dataset_name: Key under which the dataset is stored if the map is kept
+            gtm_name: Key under which the refitted map is stored if it is kept
+            agent: The agent whose session_state dict will be updated
+            basis_functions_sqrt: Side of the basis-function grid (current side
+                grows by half when no hyperparameter is given)
+            nodes_sqrt: Side of the node grid; raised automatically when it would
+                be smaller than basis_functions_sqrt
+            basis_width: Basis width factor
+            reg_coeff: Regularization coefficient
+            keep: "if_better" (default) makes the refit the session's current map
+                only when it improves the held-out scores; "always" keeps it
+                regardless; "never" only reports.
+            validation_fraction: Share of molecules held out for scoring (0.05..0.5)
+
+        Returns:
+            JSON with both hyperparameter sets, ``heldout`` and ``full_data`` scores
+            for the current and candidate map, ``improves_heldout`` and ``kept``.
+            A kept map is in session state only; persist it with save_gtm_and_data.
+
+        Raises:
+            AttributeError: If data hasn't been loaded yet
+            ValueError: If names are empty, hyperparameters are invalid, or the map
+                is a latent-space map
+        """
+        if not dataset_name or not gtm_name:
+            raise ValueError("dataset_name and gtm_name cannot be empty")
+        if keep not in gtm_map_quality.KEEP_MODES:
+            raise ValueError(f"keep must be one of {gtm_map_quality.KEEP_MODES}, not {keep!r}.")
+        from cs_copilot.storage import S3
+
+        result = gtm_map_quality.run_capacity_refit(
+            self._gtm_data,
+            basis_functions_sqrt=basis_functions_sqrt,
+            nodes_sqrt=nodes_sqrt,
+            basis_width=basis_width,
+            reg_coeff=reg_coeff,
+            validation_fraction=validation_fraction,
+        )
+        report = result.report
+        kept = keep == "always" or (keep == "if_better" and report["improves_heldout"])
+        report["kept"] = bool(kept)
+        if kept:
+            dataset_path = getattr(self._gtm_data, "dataset_path", None)
+            descriptor_type = getattr(self._gtm_data, "descriptor_type", None)
+            if agent.session_state is None:
+                agent.session_state = {}
+            agent.session_state[dataset_name] = self._gtm_data.df
+            agent.session_state[gtm_name] = result.gtm
+            # The name the next save of this map will use.
+            model_path = S3.first_free_path(
+                gtm_operations.chemical_space_artifact_path(
+                    f"{gtm_name}.pkl.gz", "gtm", "models", agent=agent
+                )
+            )
+            gtm_operations.set_session_gtm_model(agent, result.gtm, model_path)
+            if dataset_path:
+                self._gtm_data = gtm_operations.load_and_prepare_gtm_data_with_model(
+                    dataset_path,
+                    model_path,
+                    result.gtm,
+                    descriptor_type=descriptor_type,
+                    agent=agent,
+                )
+            self._remember_gtm_map(
+                dataset_path=dataset_path,
+                model_path=model_path,
+                descriptor_type=descriptor_type,
+                agent=agent,
+                session_state=session_state,
+                source_tool="refit_gtm_with_capacity",
+                label="Refitted GTM map (capacity)",
+            )
+            report["session_keys"] = {"dataset_name": dataset_name, "gtm_name": gtm_name}
+        return json.dumps(report, indent=2)
+
+    def zoom_gtm_nodes(
+        self,
+        node_ids: List[int],
+        dataset_name: str,
+        gtm_name: str,
+        agent: Agent,
+        neighbor_radius: int = 0,
+        strategy: str = "low",
+        session_state: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Build a zoomed (child) GTM map from the molecules in selected nodes.
+
+        Use for a crowded or trash region found by ``diagnose_trash_nodes``: the
+        child map is fitted only on that region's molecules and spends its whole
+        grid on differences the parent squeezed into a few nodes. The parent map
+        stays the session's current map; the child is saved as its own model and
+        dataset, which ``save_gtm_plot`` and ``project_data_on_gtm`` accept as
+        explicit paths.
+
+        Requires ``load_and_prep_data`` to have run first in this session.
+
+        Args:
+            node_ids: Parent node indices that define the region
+            dataset_name: File stem and session key for the region's dataset
+            gtm_name: File stem and session key for the child map
+            agent: The agent whose session_state dict will be updated
+            neighbor_radius: Also include nodes within this many grid steps
+            strategy: Search effort for the child map ("low", "medium" or "high")
+
+        Returns:
+            JSON with the region, the child hyperparameters, within-node similarity
+            on parent and child, a held-out comparison (``improves_heldout``; null
+            for regions under about 50 molecules, which are too small to hold any
+            out), and ``dataset_path`` / ``model_path`` of the saved child map.
+
+        Raises:
+            AttributeError: If data hasn't been loaded yet
+            ValueError: If the region holds too few molecules or names are empty
+        """
+        if not dataset_name or not gtm_name:
+            raise ValueError("dataset_name and gtm_name cannot be empty")
+        zoomed = gtm_map_quality.run_zoom(
+            self._gtm_data,
+            node_ids,
+            neighbor_radius=neighbor_radius,
+            strategy=strategy,
+            agent=agent,
+        )
+        dataset_path, model_path = gtm_operations.write_gtm_and_dataset(
+            zoomed.df, zoomed.gtm, dataset_name, gtm_name, agent=agent
+        )
+        report = zoomed.report
+        report["dataset_path"] = dataset_path
+        report["model_path"] = model_path
+        if agent.session_state is None:
+            agent.session_state = {}
+        agent.session_state[dataset_name] = zoomed.df
+        agent.session_state[gtm_name] = zoomed.gtm
+        for state in update_state_targets(agent, session_state):
+            parent_map_id = self._current_or_new_map_id(
+                state,
+                dataset_path=getattr(self._gtm_data, "dataset_path", None),
+                model_path=getattr(self._gtm_data, "model_path", None),
+                descriptor_type=getattr(self._gtm_data, "descriptor_type", None),
+                source_agent=getattr(agent, "name", None),
+                source_tool="zoom_gtm_nodes",
+            )
+            zone_id = register_session_object(
+                state,
+                "zone",
+                {
+                    "zone_type": "zoom_region",
+                    "map_id": parent_map_id,
+                    "node_ids": report["region"]["node_ids"],
+                },
+                label="Zoomed GTM region",
+                source_agent=getattr(agent, "name", None),
+                source_tool="zoom_gtm_nodes",
+                set_current=False,
+            )
+            register_session_object(
+                state,
+                "map",
+                {
+                    "map_type": "gtm_zoom",
+                    "dataset_path": dataset_path,
+                    "model_path": model_path,
+                    "descriptor_type": getattr(self._gtm_data, "descriptor_type", None),
+                    "related": {"parent_map_id": parent_map_id, "zone_id": zone_id},
+                },
+                label=f"Zoomed GTM map ({len(report['region']['node_ids'])} nodes)",
+                source_agent=getattr(agent, "name", None),
+                source_tool="zoom_gtm_nodes",
+                set_current=False,
+            )
+        return json.dumps(report, indent=2)
 
     # =========================================================================
     # Latent-Space GTM Tools (for Peptide Designer integration)

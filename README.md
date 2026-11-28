@@ -286,7 +286,7 @@ engine; in MCP mode, the external client supervises capability-filtered tools.
 | Agent | Role |
 |-------|------|
 | **ChEMBL Downloader** | Downloads and filters bioactivity data from ChEMBL (REST API by default; optional [local MySQL backend](https://chembl.gitbook.io/chembl-interface-documentation/downloads)) |
-| **GTM Agent** | Unified GTM operations: build, load, density analysis, activity landscapes, projection, and GTM sampling support |
+| **GTM Agent** | Unified GTM operations: build, load, density analysis, activity landscapes, projection, GTM sampling support, and map-quality checks (trash-node diagnosis, capacity refits, zoomed maps) |
 | **Chemoinformatician** | Downstream chemoinformatics analysis including scaffold, similarity, clustering, and SAR workflows |
 | **Report Generator** | Formats analysis results into reports and visual outputs |
 | **Molecular Designer** | Small-molecule design via autoencoder and LLM engines, including standalone and GTM-guided modes |

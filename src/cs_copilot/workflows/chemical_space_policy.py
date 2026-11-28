@@ -20,6 +20,7 @@ _KNOWN_INTENTS = (
     "density_landscape",
     "activity_landscape",
     "gtm_projection",
+    "map_quality",
     "chemotype_sar_analysis",
     "report_generation",
 )
@@ -62,6 +63,7 @@ def plan_chemical_space_analysis(
     analysis_intents:
         One or more of: ``chembl_retrieval``, ``gtm_build``, ``gtm_analysis``,
         ``density_landscape``, ``activity_landscape``, ``gtm_projection``,
+        ``map_quality`` (trash nodes, capacity, zoomed maps),
         ``chemotype_sar_analysis``, ``report_generation``. Leave empty if the user
         has not narrowed a broad "analyze chemical space" request; do not infer.
     dataset_source:
@@ -81,7 +83,8 @@ def plan_chemical_space_analysis(
         missing.append("analysis_intent")
         questions.append(
             "Which analysis do you want: ChEMBL retrieval, GTM density map, activity "
-            "landscape, projection, chemotype/SAR analysis, or report generation?"
+            "landscape, projection, map-quality check, chemotype/SAR analysis, or "
+            "report generation?"
         )
 
     if "chembl_retrieval" in intents:
@@ -133,7 +136,7 @@ def _recommended_tools(intents: list[str], can_proceed: bool) -> list[str]:
         tools.append("chembl_prepare_retrieval")
     if any(intent in intents for intent in ("gtm_build", "density_landscape")):
         tools.extend(["gtm_optimization", "gtm_save_model_and_data"])
-    if any(intent in intents for intent in ("gtm_analysis", "activity_landscape")):
+    if any(intent in intents for intent in ("gtm_analysis", "activity_landscape", "map_quality")):
         tools.extend(["gtm_load_model_only", "gtm_load_and_prep_data"])
     if "activity_landscape" in intents:
         tools.append("gtm_create_activity_landscapes")
@@ -141,6 +144,8 @@ def _recommended_tools(intents: list[str], can_proceed: bool) -> list[str]:
         tools.extend(["gtm_save_density_plot", "gtm_get_density_summary"])
     if "gtm_projection" in intents:
         tools.append("gtm_project_data")
+    if "map_quality" in intents:
+        tools.append("gtm_diagnose_trash_nodes")
     if "chemotype_sar_analysis" in intents:
         tools.append("gtm_sample_dense_nodes")
     if "report_generation" in intents:

@@ -19,6 +19,7 @@ def test_default_registry_loads_initial_skill_catalog():
         "chembl-target-retrieval",
         "gtm-density-landscape",
         "gtm-activity-landscape",
+        "gtm-map-quality",
         "molecular-design",
         "peptide-design",
         "report-generation",
